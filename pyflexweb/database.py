@@ -194,7 +194,22 @@ class FlexDatabase:
         Any failure raises MigrationError before the schema is touched.
         """
         backup_path = self._backup_path(version)
+        created = False
         try:
+            for _ in range(100):
+                try:
+                    fd = os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    backup_path = self._backup_path(version)
+                    continue
+                created = True
+                try:
+                    os.fchmod(fd, 0o600)
+                finally:
+                    os.close(fd)
+                break
+            else:
+                raise FileExistsError("Could not reserve a unique backup name after 100 attempts")
             dst = sqlite3.connect(backup_path)
             try:
                 conn.backup(dst)
@@ -202,7 +217,7 @@ class FlexDatabase:
                 dst.close()
         except (sqlite3.Error, OSError) as e:
             try:
-                if os.path.exists(backup_path):
+                if created:
                     os.remove(backup_path)
             except OSError:
                 pass

@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -241,6 +242,114 @@ class TestTokenRejection(CliTestCase):
         self.assertEqual(self.invoke("query", "remove", "nope").exit_code, 1)
         self.assertEqual(self.invoke("account", "rm", "nope").exit_code, 1)
         self.assertEqual(self.invoke("query", "list").exit_code, 0)
+
+
+class TestCrossRunPacing(CliTestCase):
+    NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+    def setUp(self):
+        super().setUp()
+        self.registry = self.db()
+        self.registry.add_account("U1", "One", "test-token")
+        self.registry.add_query("A1", "Activity", account_id="U1")
+        clock = patch("pyflexweb.handlers.datetime", wraps=datetime)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        self.clock.now.side_effect = lambda tz=None: self.NOW if tz else datetime.now()
+        self.fake = FakeIBKR({"test-token": _success_body("{q}")})
+
+    def test_recent_previous_run_waits_before_first_request_including_force(self):
+        for extra in ((), ("--query", "A1", "--force")):
+            with self.subTest(extra=extra):
+                self.registry.set_config("last_flex_request_at", "2026-12-01T11:59:40Z")
+                self.sleep.reset_mock()
+                result = self.download(self.fake, *extra)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(self.sleep.call_args_list[0].args, (100,))
+                self.assertNotIn(unittest.mock.call(120), self.sleep.call_args_list)
+                self.assertIn("ended 20s ago; requests are kept 120s apart", result.output)
+
+    def test_old_missing_invalid_and_future_timestamps_do_not_wait(self):
+        for value in (None, "2026-12-01T11:51:40Z", "garbage", "2026-12-01T12:00:01Z", "2026-12-01T12:00:00"):
+            with self.subTest(value=value):
+                if value is None:
+                    self.registry.unset_config("last_flex_request_at")
+                else:
+                    self.registry.set_config("last_flex_request_at", value)
+                self.sleep.reset_mock()
+                result = self.download(self.fake, "--force")
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(self.sleep.call_args_list, [unittest.mock.call(0.5)])
+                self.assertNotIn("before the first Flex request", result.output)
+
+    def test_first_request_delay_rounds_up(self):
+        self.registry.set_config("last_flex_request_at", "2026-12-01T11:59:40.500000Z")
+        result = self.download(self.fake)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.sleep.call_args_list[0].args, (101,))
+
+    def test_skipped_query_and_held_lock_do_not_write_timestamp(self):
+        self.assertEqual(self.download(self.fake).exit_code, 0)
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                self.registry.unset_config("last_flex_request_at")
+                with patch.object(FlexDatabase, "set_config") as write:
+                    if locked:
+                        with patch("pyflexweb.handlers.acquire_file_lock", return_value=None):
+                            result = self.download(self.fake, "--force")
+                    else:
+                        result = self.download(self.fake, "--query", "A1")
+                self.assertEqual(result.exit_code, 4 if locked else 0, result.output)
+                write.assert_not_called()
+                self.assertIsNone(self.registry.get_config("last_flex_request_at"))
+
+    def test_second_query_keeps_fixed_delay(self):
+        self.registry.add_query("A2", "Second", account_id="U1")
+        self.registry.set_config("last_flex_request_at", "2026-12-01T11:59:40Z")
+        result = self.download(self.fake)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.sleep.call_args_list, [unittest.mock.call(n) for n in (100, 0.5, INTER_QUERY_DELAY_SECONDS, 0.5)])
+
+    def test_timestamp_written_after_send_and_poll_success_or_failure(self):
+        original_set = FlexDatabase.set_config
+        for failure in (None, "send", "poll"):
+            with self.subTest(failure=failure):
+                self.registry.unset_config("last_flex_request_at")
+                writes = []
+                calls = []
+
+                def record(db, key, value, writes=writes, calls=calls):
+                    if key == "last_flex_request_at":
+                        writes.append((len(calls), value))
+                    original_set(db, key, value)
+
+                def exchange(url, timeout=None, calls=calls, failure=failure):
+                    calls.append(urlparse(url).path.rsplit(".", 1)[-1])
+                    if failure == "send" or (failure == "poll" and calls[-1] == "GetStatement"):
+                        return _response(INVALID_QUERY_BODY)
+                    return self.fake(url, timeout)
+
+                with patch.object(FlexDatabase, "set_config", record):
+                    result = self.download(exchange, "--force")
+                self.assertEqual(result.exit_code, 1 if failure else 0, result.output)
+                self.assertEqual([n for n, _ in writes], [1] if failure == "send" else [1, len(calls)])
+                self.assertTrue(all(value == "2026-12-01T12:00:00Z" for _, value in writes))
+                self.assertEqual(self.registry.get_config("last_flex_request_at"), "2026-12-01T12:00:00Z")
+
+    def test_nothing_due_does_not_write_timestamp(self):
+        self.assertEqual(self.download(self.fake).exit_code, 0)
+        self.registry.unset_config("last_flex_request_at")
+        with patch.object(FlexDatabase, "set_config") as write:
+            result = self.download(self.fake)
+        self.assertEqual(result.exit_code, 0, result.output)
+        write.assert_not_called()
+        self.assertIsNone(self.registry.get_config("last_flex_request_at"))
+
+    def test_timestamp_write_failure_warns_once_and_download_succeeds(self):
+        with patch.object(FlexDatabase, "set_config", side_effect=sqlite3.OperationalError("write failed")):
+            result = self.download(self.fake)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(result.stderr.count("Warning: could not save last_flex_request_at"), 1)
 
 
 class TestDownloadType(CliTestCase):
@@ -643,6 +752,81 @@ class TestMigrationBackup(unittest.TestCase):
         db = FlexDatabase(self.dir)
         self.addCleanup(db.close)
         return db
+
+    def test_backup_mode_and_contents_under_permissive_umasks(self):
+        for mask in (0o022, 0o000):
+            for source_mode in (0o600, 0o644):
+                for existing in (False, True):
+                    with self.subTest(mask=mask, source_mode=source_mode, existing=existing), tempfile.TemporaryDirectory() as data_dir:
+                        make_v6_db(data_dir).close()
+                        os.chmod(os.path.join(data_dir, "status.db"), source_mode)
+                        plain = os.path.join(data_dir, "status.db.v6.bak")
+                        if existing:
+                            with open(plain, "wb") as f:
+                                f.write(b"previous backup")
+                        old_mask = os.umask(mask)
+                        try:
+                            db = FlexDatabase(data_dir)
+                            db.close()
+                        finally:
+                            os.umask(old_mask)
+                        if existing:
+                            with open(plain, "rb") as f:
+                                self.assertEqual(f.read(), b"previous backup")
+                            [backup_path] = glob.glob(os.path.join(data_dir, "status.db.v6.*.bak"))
+                        else:
+                            backup_path = plain
+                        self.assertEqual(stat.S_IMODE(os.stat(backup_path).st_mode), 0o600)
+                        conn = sqlite3.connect(backup_path)
+                        try:
+                            self.assertEqual(conn.execute("SELECT value FROM config WHERE key='db_version'").fetchone()[0], "6")
+                            self.assertEqual(conn.execute("SELECT id FROM accounts").fetchall(), [("U1",)])
+                            self.assertEqual(conn.execute("SELECT id FROM queries").fetchall(), [("A1",)])
+                            self.assertNotIn("token_expires_at", [r[1] for r in conn.execute("PRAGMA table_info(accounts)")])
+                        finally:
+                            conn.close()
+
+    def test_backup_name_collision_retries_without_overwriting(self):
+        make_v6_db(self.dir).close()
+        original_open = os.open
+        collided = []
+
+        def race(path, flags, mode=0o777):
+            if flags & os.O_EXCL and len(collided) < 2:
+                with open(path, "wb") as f:
+                    f.write(b"racing backup")
+                collided.append(path)
+            return original_open(path, flags, mode)
+
+        with patch("pyflexweb.database.os.open", side_effect=race):
+            self._open()
+        for path in collided:
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), b"racing backup")
+        backups = set(glob.glob(os.path.join(self.dir, "*.bak"))) - set(collided)
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(stat.S_IMODE(os.stat(backups.pop()).st_mode), 0o600)
+
+    def test_backup_collisions_are_bounded_and_preserve_existing_file(self):
+        make_v6_db(self.dir).close()
+        path = os.path.join(self.dir, "status.db.v6.bak")
+        with open(path, "wb") as f:
+            f.write(b"existing backup")
+        with patch.object(FlexDatabase, "_backup_path", return_value=path) as choose:
+            with self.assertRaises(MigrationError):
+                self._open()
+        self.assertEqual(choose.call_count, 101)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"existing backup")
+        self.assertEqual(db_version(self.dir), "6")
+
+    def test_backup_chmod_failure_removes_partial_file(self):
+        make_v6_db(self.dir).close()
+        with patch("pyflexweb.database.os.fchmod", side_effect=OSError("chmod failed")):
+            with self.assertRaises(MigrationError):
+                self._open()
+        self.assertEqual(glob.glob(os.path.join(self.dir, "*.bak")), [])
+        self.assertEqual(db_version(self.dir), "6")
 
     def test_backup_includes_uncheckpointed_wal_rows(self):
         writer = make_v6_db(self.dir, wal=True)

@@ -127,8 +127,10 @@ pyflexweb status
 
 When more than one query is due, `download` waits two minutes between actual
 Flex statement-generation requests to avoid IBKR's token-level burst throttle.
-There is no initial or trailing delay, and skipped/up-to-date queries do not
-add a wait.
+There is no trailing delay, and skipped/up-to-date queries do not add a wait.
+Across runs sharing this registry on the host, the first request waits out any
+remaining part of the two minutes since the previous exchange ended.
+This spacing is global across tokens and also applies to `--force` downloads.
 
 Every IBKR GET has a 30s connect / 120s read timeout, so a connection IBKR
 accepts but never answers fails instead of hanging indefinitely (previously
@@ -190,8 +192,8 @@ Queries of other accounts continue normally, and the run exits 3.
 
 Output compatibility: in every situation that existed up to v0.4.1, `download`
 prints the same lines as before, byte for byte. The output differs only in
-the two token cases above: an account's later queries after a refusal, and a
-refusal while polling.
+the two token cases above (an account's later queries after a refusal, and a
+refusal while polling), and the cross-run pacing message when a wait is needed.
 
 ### One download at a time
 
@@ -207,13 +209,19 @@ user still works) and never deleted.
 
 ### Schema migrations
 
-Opening a registry with an older schema migrates it in place. `--help`,
-`--version` and usage errors never open the registry, so they never create or
-migrate anything. Migrations take an exclusive lock on `migrate.lock` in the
-data directory (waiting up to 60 s; another process opening the registry at the
+Opening a registry with an older schema migrates it in place. All commands open
+the registry except `--help`, `--version` and bare `pyflexweb`; invocations rejected
+as usage errors also never open it. To trigger the one-off migration or check
+after an upgrade, run `pyflexweb query list`, which prints no token material.
+`pyflexweb account list` prints the first 8 characters of each token (the whole
+token if it is 8 characters or shorter), so its table output does not belong in
+logs or pasted output; `--json` omits tokens.
+
+Migrations take an exclusive lock on `migrate.lock` in the data directory (waiting up to 60 s; another process opening the registry at the
 same moment waits and then finds it migrated). Before changing anything, the
 migration writes `status.db.v<old version>.bak` with SQLite's backup API, so
-rows still in the WAL are included. An existing backup is never overwritten: a
+rows still in the WAL are included; the backup is always mode 0600. An existing
+backup is never overwritten: a
 `status.db.v<N>.<UTC timestamp>.bak` is written instead. If the backup cannot
 be written, the migration stops with an error and `status.db` is left as it was.
 

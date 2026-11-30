@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import sys
 import time
 from datetime import UTC, datetime, timedelta, timezone
@@ -557,6 +558,16 @@ def _run_download(args: dict[str, Any], db: FlexDatabase, query_type: str | None
     # account_id -> the error that rejected its token earlier in this run
     rejected_accounts: dict[str, FlexError] = {}
     requests_issued = 0
+    timestamp_warning_printed = False
+
+    def record_flex_request() -> None:
+        nonlocal timestamp_warning_printed
+        try:
+            db.set_config("last_flex_request_at", datetime.now(UTC).strftime(UTC_TIMESTAMP_FORMAT))
+        except sqlite3.Error:
+            if not timestamp_warning_printed:
+                print("Warning: could not save last_flex_request_at; cross-run spacing may be unavailable.", file=sys.stderr, flush=True)
+                timestamp_warning_printed = True
 
     def reject_token(account_id: str, error: FlexError) -> None:
         nonlocal token_rejected
@@ -613,15 +624,29 @@ def _run_download(args: dict[str, Any], db: FlexDatabase, query_type: str | None
 
         # Request report from IBKR. Space actual network requests—not skipped
         # queries—so multi-query runs do not trip the token's burst throttle.
-        # Waiting before each request after the first avoids both an initial
-        # delay and an unnecessary trailing delay.
         if requests_issued:
             print(f"  Waiting {INTER_QUERY_DELAY_SECONDS}s before the next Flex request...")
             time.sleep(INTER_QUERY_DELAY_SECONDS)
+        else:
+            # Global across tokens, matching the existing in-run pacing.
+            last_request = db.get_config("last_flex_request_at")
+            try:
+                last_request_at = datetime.fromisoformat(last_request)
+                elapsed = (datetime.now(UTC) - last_request_at).total_seconds()
+            except (TypeError, ValueError):
+                elapsed = -1
+            if 0 <= elapsed < INTER_QUERY_DELAY_SECONDS:
+                delay = math.ceil(INTER_QUERY_DELAY_SECONDS - elapsed)
+                print(
+                    f"  Waiting {delay}s before the first Flex request (the previous one, from another run, "
+                    f"ended {int(elapsed)}s ago; requests are kept {INTER_QUERY_DELAY_SECONDS}s apart)..."
+                )
+                time.sleep(delay)
 
         client = IBKRFlexClient(token)
         requests_issued += 1
         request_id = client.request_report(query_id)
+        record_flex_request()
         if not request_id:
             print("  Failed to request report.")
             error = _as_flex_error(getattr(client, "last_error", None))
@@ -667,6 +692,9 @@ def _run_download(args: dict[str, Any], db: FlexDatabase, query_type: str | None
             print(" waiting...")
             if attempt < args.max_attempts:
                 time.sleep(args.poll_interval)
+
+        if args.max_attempts > 0:
+            record_flex_request()
 
         if not report_xml:
             if last_get_error is not None and last_get_error.kind == "token":
