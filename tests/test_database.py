@@ -19,7 +19,7 @@ class TestFlexDatabase(unittest.TestCase):
         self.patcher = patch("platformdirs.user_data_dir")
         self.mock_user_data_dir = self.patcher.start()
         self.mock_user_data_dir.return_value = self.temp_db_dir
-        self.db = FlexDatabase()
+        self.db = FlexDatabase(self.temp_db_dir)
 
     def tearDown(self):
         self.patcher.stop()
@@ -235,7 +235,7 @@ class TestAccountOperations(unittest.TestCase):
         self.patcher = patch("platformdirs.user_data_dir")
         self.mock_user_data_dir = self.patcher.start()
         self.mock_user_data_dir.return_value = self.temp_db_dir
-        self.db = FlexDatabase()
+        self.db = FlexDatabase(self.temp_db_dir)
 
     def tearDown(self):
         self.patcher.stop()
@@ -342,7 +342,7 @@ class TestQueryAccountIntegration(unittest.TestCase):
         self.patcher = patch("platformdirs.user_data_dir")
         self.mock_user_data_dir = self.patcher.start()
         self.mock_user_data_dir.return_value = self.temp_db_dir
-        self.db = FlexDatabase()
+        self.db = FlexDatabase(self.temp_db_dir)
 
     def tearDown(self):
         self.patcher.stop()
@@ -453,11 +453,11 @@ class TestDatabaseMigration(unittest.TestCase):
         """v4 + global token → placeholder account, queries assigned, warning shown."""
         self._make_v4_db(with_token=True, with_query=True)
         with patch("platformdirs.user_data_dir", return_value=self.temp_db_dir):
-            db = FlexDatabase()
+            db = FlexDatabase(self.temp_db_dir)
 
         c = db.conn.cursor()
         c.execute("SELECT value FROM config WHERE key = 'db_version'")
-        self.assertEqual(c.fetchone()[0], "6")
+        self.assertEqual(c.fetchone()[0], str(FlexDatabase.DB_VERSION))
 
         placeholder = db.get_account(PLACEHOLDER_ACCOUNT_ID)
         self.assertIsNotNone(placeholder)
@@ -489,7 +489,7 @@ class TestDatabaseMigration(unittest.TestCase):
         """v4 without global token: orphan queries preserved via placeholder with __MISSING__ token."""
         self._make_v4_db(with_token=False, with_query=True)
         with patch("platformdirs.user_data_dir", return_value=self.temp_db_dir):
-            db = FlexDatabase()
+            db = FlexDatabase(self.temp_db_dir)
 
         # Placeholder account created with marker token
         placeholder = db.get_account(PLACEHOLDER_ACCOUNT_ID)
